@@ -385,6 +385,19 @@ struct Index {
   @State renameText: string = '';
   private groupNames: Map<string, string> = new Map<string, string>();
 
+  // 节点搜索：从分组标题右侧的放大镜进入，默认只搜这一组，可切到全部
+  @State searchOpen: boolean = false;
+  @State searchKey: string = '';
+  @State searchTitle: string = '';
+  @State searchText: string = '';
+  // 0 = 只搜本组；1 = 全部节点
+  @State searchScope: number = 0;
+  // 命中的节点下标缓存：键盘每敲一个字都会重绘，864 个节点不能每帧全量扫
+  private searchCacheKey: string = '';
+  private searchCacheHits: number[] = [];
+  // 命中节点 -> 所在分组名：算命中时顺手记下来，行渲染时不用再挨个组找
+  private searchTitles: Map<number, string> = new Map<number, string>();
+
   // 测速停止标志：批次间隙与单点测速轮询循环都会检查
   private testStop: boolean = false;
 
@@ -1498,6 +1511,9 @@ struct Index {
   /** 每个分组默认只渲染 PAGE_SIZE 个节点，避免几百项一次性建出来卡住主线程。 */
   static PAGE_SIZE: number = 80;
 
+  /** 搜索结果最多渲染这么多行，剩下的靠更精确的关键词收窄 */
+  static SEARCH_LIMIT: number = 120;
+
   private groupPage: Map<string, number> = new Map<string, number>();
 
   nodeLimit(group: NodeGroup): number {
@@ -1527,6 +1543,192 @@ struct Index {
       }
     }
     return undefined;
+  }
+
+  // ---------- 节点搜索 ----------
+
+  openGroupSearch(key: string, title: string): void {
+    this.searchKey = key;
+    this.searchTitle = title;
+    this.searchText = '';
+    this.searchScope = 0;
+    this.searchOpen = true;
+  }
+
+  closeGroupSearch(): void {
+    this.searchOpen = false;
+    this.searchText = '';
+  }
+
+  /** 命中的节点下标。搜索范围跟着分组走，顺序和列表一致（含延迟排序）。 */
+  searchHits(): number[] {
+    const query: string = this.searchText.trim().toLowerCase();
+    const cacheKey: string = String(this.searchScope) + '\u0001' + this.searchKey + '\u0001' +
+      query + '\u0001' + String(this.stamp) + '\u0001' + String(this.profiles.length);
+    if (cacheKey === this.searchCacheKey) {
+      return this.searchCacheHits;
+    }
+    const hits: number[] = [];
+    this.searchTitles.clear();
+    if (query.length > 0) {
+      // 空格分隔多个关键词，全部命中才算（比如「香港 01」）
+      const rawTokens: string[] = query.split(' ');
+      const tokens: string[] = [];
+      for (let i = 0; i < rawTokens.length; i++) {
+        if (rawTokens[i].length > 0) {
+          tokens.push(rawTokens[i]);
+        }
+      }
+      const groups: NodeGroup[] = this.groupList();
+      for (let g = 0; g < groups.length; g++) {
+        if (this.searchScope === 0 && groups[g].key !== this.searchKey) {
+          continue;
+        }
+        const indices: number[] = groups[g].indices;
+        for (let n = 0; n < indices.length; n++) {
+          const index: number = indices[n];
+          const p: Profile | undefined = this.profiles[index];
+          if (p === undefined) {
+            continue;
+          }
+          const hay: string = (p.name + ' ' + p.type + ' ' + p.server + ' ' + String(p.port)).toLowerCase();
+          let all: boolean = true;
+          for (let t = 0; t < tokens.length; t++) {
+            if (hay.indexOf(tokens[t]) < 0) {
+              all = false;
+              break;
+            }
+          }
+          if (all) {
+            hits.push(index);
+            this.searchTitles.set(index, groups[g].title);
+          }
+        }
+      }
+    }
+    this.searchCacheKey = cacheKey;
+    this.searchCacheHits = hits;
+    return hits;
+  }
+
+  searchTotal(): number {
+    if (this.searchScope === 1) {
+      return this.profiles.length;
+    }
+    const group: NodeGroup | undefined = this.nodeGroupByKey(this.searchKey);
+    return group !== undefined ? group.indices.length : 0;
+  }
+
+  groupTitleOf(index: number): string {
+    const title: string | undefined = this.searchTitles.get(index);
+    return title !== undefined ? title : '';
+  }
+
+  /** 搜索命中后点一下：把主列表滚到该节点所在分组并展开到它那一页，再选中。 */
+  applySearchHit(index: number): void {
+    if (this.multiMode) {
+      this.toggleChecked(index);
+      return;
+    }
+    this.revealNode(index);
+    this.selectNode(index);
+    this.closeGroupSearch();
+  }
+
+  /** 展开节点所在分组，并把「再显示」的分页拉到能覆盖它，否则选中了也看不见。 */
+  revealNode(index: number): void {
+    const groups: NodeGroup[] = this.groupList();
+    let target: NodeGroup | undefined = undefined;
+    let pos: number = -1;
+    for (let g = 0; g < groups.length; g++) {
+      const at: number = groups[g].indices.indexOf(index);
+      if (at >= 0) {
+        target = groups[g];
+        pos = at;
+        break;
+      }
+    }
+    if (target === undefined) {
+      return;
+    }
+    let changed: boolean = false;
+    if (target.key.length > 0 && !this.groupOpen(target)) {
+      const opened: string[] = this.openedKeys.slice();
+      if (opened.indexOf(target.key) < 0) {
+        opened.push(target.key);
+      }
+      this.openedKeys = opened;
+      const closed: string[] = this.closedKeys.slice();
+      const ci: number = closed.indexOf(target.key);
+      if (ci >= 0) {
+        closed.splice(ci, 1);
+        this.closedKeys = closed;
+      }
+      changed = true;
+    }
+    const need: number = pos + 1;
+    if (this.nodeLimit(target) < need) {
+      this.groupPage.set(target.key, Math.ceil(need / Index.PAGE_SIZE) * Index.PAGE_SIZE);
+      this.pageSeq = this.pageSeq + 1;
+      changed = true;
+    }
+    if (changed) {
+      this.bump();
+    }
+  }
+
+  // @Builder 内部不能声明局部变量，搜索结果行的取数都收在这里
+  hitName(index: number): string {
+    const p: Profile | undefined = this.profiles[index];
+    return p !== undefined ? p.name : '';
+  }
+
+  hitMeta(index: number): string {
+    const p: Profile | undefined = this.profiles[index];
+    if (p === undefined) {
+      return '';
+    }
+    const addr: string = p.type.toUpperCase() + ' · ' + p.server + ':' + String(p.port);
+    if (this.searchScope === 1) {
+      const title: string = this.groupTitleOf(index);
+      return title.length > 0 ? title + ' · ' + addr : addr;
+    }
+    return addr;
+  }
+
+  hitDelayText(index: number): string {
+    const p: Profile | undefined = this.profiles[index];
+    if (p === undefined) {
+      return '';
+    }
+    const speed: number = p.speed !== undefined ? p.speed : -1;
+    const tested: boolean = p.delayTested !== undefined ? p.delayTested : false;
+    if (speed === 0 || (tested && p.delay < 0)) {
+      return '-1';
+    }
+    return p.delay >= 0 ? String(p.delay) + ' ms' : '—';
+  }
+
+  hitDelayColor(index: number): string {
+    const p: Profile | undefined = this.profiles[index];
+    if (p === undefined) {
+      return '#8A8A8A';
+    }
+    const speed: number = p.speed !== undefined ? p.speed : -1;
+    const tested: boolean = p.delayTested !== undefined ? p.delayTested : false;
+    if (speed === 0 || (tested && p.delay < 0)) {
+      return '#D93026';
+    }
+    return p.delay >= 0 && p.delay < 1500 ? '#2E7D32' : '#8A8A8A';
+  }
+
+  searchShownHits(): number[] {
+    return this.searchHits().slice(0, Index.SEARCH_LIMIT);
+  }
+
+  searchRestText(): string {
+    const rest: number = this.searchHits().length - Index.SEARCH_LIMIT;
+    return rest > 0 ? '还有 ' + String(rest) + ' 个匹配，输入更具体的关键词缩小范围' : '';
   }
 
   toggleKey(key: string): void {
@@ -4633,8 +4835,8 @@ struct Index {
 
   @Builder
   groupHeaderRow(row: NodeRow) {
-    // 手动节点组只有一个「测速」，压成一行；订阅组要放改名/更新/测速，用两行，
-    // 免得标题被按钮挤成「订阅 · …」，改名后自己也看不全
+    // 手动节点组只放「搜索 + 测速」，压成一行；订阅组要放搜索/改名/更新/测速/删除，
+    // 标题给足宽度，按钮统一 30，免得被挤成「订阅 · …」看不全
     if (row.groupKey.length === 0) {
       Row({ space: 10 }) {
         Text(row.groupTitle)
@@ -4650,6 +4852,19 @@ struct Index {
         Text(String(row.groupCount) + ' 个')
           .fontSize(13)
           .fontColor('#5F6B7A')
+        // 搜索：节点多的时候按名字/服务器找
+        Row() {
+          Image($r('app.media.ic_search')).width(20).height(20).objectFit(ImageFit.Contain)
+        }
+        .width(36)
+        .height(36)
+        .justifyContent(FlexAlign.Center)
+        .backgroundColor('#F1F5FF')
+        .borderRadius(18)
+        .border({ width: 1, color: '#DCE7FF' })
+        .onClick(() => {
+          this.openGroupSearch(row.groupKey, row.groupTitle);
+        })
         Row() {
           Image($r('app.media.ic_bolt')).width(20).height(20).objectFit(ImageFit.Contain)
         }
@@ -4668,7 +4883,7 @@ struct Index {
       .margin({ top: 10 })
     } else {
       Column() {
-        Row({ space: 6 }) {
+        Row({ space: 4 }) {
           Text(row.groupOpen ? '▾' : '▸')
             .fontSize(20)
             .fontColor('#2E2E2E')
@@ -4697,15 +4912,29 @@ struct Index {
               this.toggleKey(row.groupKey);
             })
 
+          // 搜索：放大镜，只搜这一组，进去后可切「全部」
+          Row() {
+            Image($r('app.media.ic_search')).width(18).height(18).objectFit(ImageFit.Contain)
+          }
+          .width(30)
+          .height(30)
+          .justifyContent(FlexAlign.Center)
+          .backgroundColor('#D8E6FF')
+          .borderRadius(15)
+          .border({ width: 1, color: '#C2D8FF' })
+          .onClick(() => {
+            this.openGroupSearch(row.groupKey, row.groupTitle);
+          })
+
           // 改名：铅笔（描边轮廓 + 笔尖分界线）
           Row() {
             Image($r('app.media.ic_pencil')).width(18).height(18).objectFit(ImageFit.Contain)
           }
-          .width(32)
-          .height(32)
+          .width(30)
+          .height(30)
           .justifyContent(FlexAlign.Center)
           .backgroundColor('#F1F5FF')
-          .borderRadius(16)
+          .borderRadius(15)
           .border({ width: 1, color: '#DCE7FF' })
           .onClick(() => {
             this.openRename(row.groupKey);
@@ -4715,11 +4944,11 @@ struct Index {
           Row() {
             Image($r('app.media.ic_refresh')).width(18).height(18).objectFit(ImageFit.Contain)
           }
-          .width(32)
-          .height(32)
+          .width(30)
+          .height(30)
           .justifyContent(FlexAlign.Center)
           .backgroundColor('#F1F5FF')
-          .borderRadius(16)
+          .borderRadius(15)
           .border({ width: 1, color: '#DCE7FF' })
           .onClick(() => {
             this.refreshGroup(row.groupKey);
@@ -4729,11 +4958,11 @@ struct Index {
           Row() {
             Image($r('app.media.ic_bolt')).width(18).height(18).objectFit(ImageFit.Contain)
           }
-          .width(32)
-          .height(32)
+          .width(30)
+          .height(30)
           .justifyContent(FlexAlign.Center)
           .backgroundColor('#D8E6FF')
-          .borderRadius(16)
+          .borderRadius(15)
           .border({ width: 1, color: '#C2D8FF' })
           .onClick(() => {
             this.testGroupByKey(row.groupKey);
@@ -4741,13 +4970,13 @@ struct Index {
 
           // 删除整组：红色 ✕，先弹确认再删
           Row() {
-            Text('✕').fontSize(16).fontColor('#C62828')
+            Text('✕').fontSize(15).fontColor('#C62828')
           }
-          .width(32)
-          .height(32)
+          .width(30)
+          .height(30)
           .justifyContent(FlexAlign.Center)
           .backgroundColor('#FDECEA')
-          .borderRadius(16)
+          .borderRadius(15)
           .border({ width: 1, color: '#F5C6C2' })
           .onClick(() => {
             this.deleteGroup(row.groupKey);
@@ -5768,6 +5997,150 @@ struct Index {
     .backgroundColor('#FFFFFF')
   }
 
+  // ---------- 节点搜索面板 ----------
+
+  @Builder
+  searchScopeChip(label: string, scope: number) {
+    Text(label)
+      .fontSize(13)
+      .fontColor(this.searchScope === scope ? '#FFFFFF' : '#4A4A4A')
+      .padding({ left: 14, right: 14, top: 7, bottom: 7 })
+      .borderRadius(15)
+      .backgroundColor(this.searchScope === scope ? '#0A59F7' : '#F0F2F5')
+      .onClick(() => {
+        this.searchScope = scope;
+      })
+  }
+
+  @Builder
+  searchHitRow(index: number) {
+    Row({ space: 10 }) {
+      Column({ space: 3 }) {
+        Text(this.hitName(index))
+          .fontSize(16)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+        Text(this.hitMeta(index))
+          .fontSize(12)
+          .fontColor('#6B7280')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+
+      Text(this.hitDelayText(index))
+        .fontSize(14)
+        .fontColor(this.hitDelayColor(index))
+
+      if (index === this.selected) {
+        Text('✓').fontSize(15).fontColor('#0A59F7')
+      }
+    }
+    .width('100%')
+    .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+    .borderRadius(10)
+    .backgroundColor(index === this.selected ? '#EAF1FF' : '#F5F7FC')
+    .onClick(() => {
+      this.applySearchHit(index);
+    })
+  }
+
+  @Builder
+  searchPanelView() {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        Button('返回')
+          .width(76)
+          .height(38)
+          .fontSize(14)
+          .backgroundColor('#F0F0F0')
+          .fontColor('#333333')
+          .onClick(() => {
+            this.closeGroupSearch();
+          })
+        Column({ space: 2 }) {
+          Text('搜索节点').fontSize(19).fontWeight(FontWeight.Bold)
+          Text((this.searchScope === 1 ? '全部节点' : this.searchTitle) +
+            ' · 共 ' + String(this.searchTotal()) + ' 个')
+            .fontSize(12)
+            .fontColor('#8A8F99')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        if (this.searchText.trim().length > 0) {
+          Text(String(this.searchHits().length) + ' 个匹配')
+            .fontSize(12)
+            .fontColor('#0A59F7')
+        }
+      }
+      .width('100%')
+
+      // 默认只搜当前分组；节点在别的订阅里时切「全部节点」
+      Row({ space: 8 }) {
+        this.searchScopeChip('本组', 0)
+        this.searchScopeChip('全部节点', 1)
+        Blank()
+      }
+      .width('100%')
+
+      TextInput({ text: this.searchText, placeholder: '节点名 / 服务器 / 端口，空格分隔多个词' })
+        .width('100%')
+        .height(46)
+        .fontSize(15)
+        .defaultFocus(true)
+        .onChange((v: string) => {
+          this.searchText = v;
+        })
+
+      if (this.searchText.trim().length === 0) {
+        Column({ space: 8 }) {
+          Image($r('app.media.ic_search')).width(34).height(34).objectFit(ImageFit.Contain).opacity(0.5)
+          Text('输入关键词开始搜索').fontSize(14).fontColor('#8A8F99')
+          Text('可搜节点名、服务器地址或端口；「全部节点」跨分组查找').fontSize(12).fontColor('#A0A5AD')
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .justifyContent(FlexAlign.Center)
+      } else if (this.searchHits().length === 0) {
+        Column({ space: 8 }) {
+          Text('没有匹配的节点').fontSize(15).fontColor('#5A5A5A')
+          Text('换个关键词，或切到「全部节点」再找找').fontSize(12).fontColor('#A0A5AD')
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .justifyContent(FlexAlign.Center)
+      } else {
+        List({ space: 6 }) {
+          ForEach(this.searchShownHits(), (index: number) => {
+            ListItem() {
+              this.searchHitRow(index)
+            }
+          }, (index: number) => 'hit:' + String(index))
+        }
+        .width('100%')
+        .layoutWeight(1)
+
+        if (this.searchRestText().length > 0) {
+          Text(this.searchRestText())
+            .fontSize(12)
+            .fontColor('#8A8F99')
+            .width('100%')
+            .textAlign(TextAlign.Center)
+        }
+      }
+    }
+    .padding(16)
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#FFFFFF')
+    .alignItems(HorizontalAlign.Start)
+  }
+
   // ---------- 日志查看器面板 ----------
 
   @Builder
@@ -6225,6 +6598,10 @@ struct Index {
 
       if (this.renameKey.length > 0) {
         this.renamePanel()
+      }
+
+      if (this.searchOpen) {
+        this.searchPanelView()
       }
 
       if (this.logPanel) {
