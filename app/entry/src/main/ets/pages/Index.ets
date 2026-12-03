@@ -1652,7 +1652,7 @@ struct Index {
       return;
     }
     let changed: boolean = false;
-    if (target.key.length > 0 && !this.groupOpen(target)) {
+    if (!this.groupOpen(target)) {
       const opened: string[] = this.openedKeys.slice();
       if (opened.indexOf(target.key) < 0) {
         opened.push(target.key);
@@ -1738,11 +1738,8 @@ struct Index {
     }
   }
 
-  /** 分组是否展开：手动组永远展开；订阅组超过 8 个节点时默认收起。 */
+  /** 分组是否展开：超过 8 个节点默认收起；用户手动展开/收起的状态记在 opened/closedKeys。 */
   groupOpen(group: NodeGroup): boolean {
-    if (group.key.length === 0) {
-      return true;
-    }
     if (this.closedKeys.indexOf(group.key) >= 0) {
       return false;
     }
@@ -1753,9 +1750,6 @@ struct Index {
   }
 
   toggleGroup(group: NodeGroup): void {
-    if (group.key.length === 0) {
-      return;
-    }
     const open: boolean = this.groupOpen(group);
     const opened: string[] = this.openedKeys.slice();
     const closed: string[] = this.closedKeys.slice();
@@ -4839,6 +4833,15 @@ struct Index {
     // 标题给足宽度，按钮统一 30，免得被挤成「订阅 · …」看不全
     if (row.groupKey.length === 0) {
       Row({ space: 10 }) {
+        Text(row.groupOpen ? '▾' : '▸')
+          .fontSize(20)
+          .fontColor('#2E2E2E')
+          .height(34)
+          .width(24)
+          .textAlign(TextAlign.Center)
+          .onClick(() => {
+            this.toggleKey(row.groupKey);
+          })
         Text(row.groupTitle)
           .fontSize(17)
           .fontWeight(FontWeight.Medium)
